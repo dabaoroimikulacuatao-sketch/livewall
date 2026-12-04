@@ -1,6 +1,6 @@
 [package]
 name = "livewall"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 build = "build.rs"
 
@@ -8,14 +8,23 @@ build = "build.rs"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
-    "Win32_Security",          # bắt buộc cho CreateMutexW / CreateWaitableTimerExW
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
-    "Win32_System_Threading",  # CreateMutexW, waitable timer
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-image = { version = "0.25", default-features = false, features = ["gif", "png"] }
+# Ảnh tĩnh. Ảnh động dùng thẳng gif/png (vốn đã là phụ thuộc của image) để tái sử dụng bộ đệm.
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png"] }
+gif = "0.14"
+png = "0.18"
 
 [profile.release]
 opt-level = "z"
@@ -23,10 +32,12 @@ lto = true
 codegen-units = 1
 strip = true
 
-# Tuỳ chọn: bỏ dấu # để giải mã nhanh hơn (đỡ tốn CPU), đổi lại file .exe to hơn một chút.
-# [profile.release.package.image]
-# opt-level = 3
-# [profile.release.package.gif]
-# opt-level = 3
-# [profile.release.package.weezl]
-# opt-level = 3
+# Các vòng lặp giải mã và ghép ảnh được tối ưu theo tốc độ để đỡ tốn CPU.
+[profile.release.package.livewall]
+opt-level = 3
+[profile.release.package.gif]
+opt-level = 3
+[profile.release.package.weezl]
+opt-level = 3
+[profile.release.package.png]
+opt-level = 3

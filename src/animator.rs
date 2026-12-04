@@ -1,155 +1,328 @@
-//! Giải mã GIF / APNG / PNG trên luồng nền, trả từng frame BGRA qua channel.
+//! Giải mã streaming: mỗi lần chỉ một frame, ghép vào canvas, tái sử dụng bộ đệm.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::Arc;
 use std::time::Duration;
 
-use image::codecs::gif::GifDecoder;
-use image::codecs::png::PngDecoder;
-use image::{AnimationDecoder, DynamicImage, ImageResult};
+use crate::compose::{Canvas, Disposal, Disposer, Rect};
+use crate::config::ScaleMode;
+use crate::logic::placement;
 
-/// 60 FPS.
-pub const MIN_FRAME_TIME: Duration = Duration::from_micros(16_667);
+const MAX_PIXELS: usize = 4096 * 4096;
 
-/// Ảnh động nhỏ (tổng frame đã giải nén <= mức này) được giữ trong RAM để
-/// khỏi phải giải mã lại mỗi vòng lặp.
-const CACHE_BUDGET: usize = 12 * 1024 * 1024;
-
-pub struct Frame {
-    pub width: u32,
-    pub height: u32,
-    /// BGRA, dòng trên cùng trước (top-down).
-    pub bgra: Vec<u8>,
+pub struct Step {
+    pub changed: Rect,
     pub delay: Duration,
 }
 
-pub type Message = Result<Arc<Frame>, String>;
-
-type Frames = Box<dyn Iterator<Item = ImageResult<image::Frame>>>;
-
-pub fn spawn(path: PathBuf) -> std::io::Result<Receiver<Message>> {
-    // Dung lượng 0: luồng giải mã chỉ làm trước đúng 1 frame rồi ngủ.
-    // Khi giao diện tạm dừng, việc giải mã cũng tự dừng theo.
-    let (tx, rx) = sync_channel(0);
-    std::thread::Builder::new()
-        .name("decoder".into())
-        .stack_size(512 * 1024)
-        .spawn(move || {
-            if let Err(error) = decode_loop(&path, &tx) {
-                let _ = tx.send(Err(error));
-            }
-        })?;
-    Ok(rx)
+pub struct Media {
+    pub canvas: Canvas,
+    /// `None` = ảnh tĩnh, canvas đã hoàn chỉnh.
+    pub animation: Option<Animation>,
 }
 
-fn decode_loop(path: &Path, tx: &SyncSender<Message>) -> Result<(), String> {
-    let fail = |e: &dyn std::fmt::Display| format!("Lỗi đọc {}: {e}", path.display());
+pub struct Animation(Kind);
 
-    let mut cache: Option<Vec<Arc<Frame>>> = Some(Vec::new());
-    let mut cached_bytes = 0usize;
+enum Kind {
+    Gif(Box<GifStream>),
+    Apng(Box<ApngStream>),
+}
 
-    loop {
-        let mut count = 0usize;
-
-        for item in open_frames(path).map_err(|e| fail(&e))? {
-            let frame = match item {
-                Ok(frame) => Arc::new(convert(frame)),
-                // File bị cắt cụt: lặp lại phần đã đọc được.
-                Err(_) if count > 0 => break,
-                Err(e) => return Err(fail(&e)),
-            };
-            count += 1;
-
-            if let Some(frames) = cache.as_mut() {
-                cached_bytes += frame.bgra.len();
-                if cached_bytes <= CACHE_BUDGET {
-                    frames.push(Arc::clone(&frame));
-                } else {
-                    cache = None; // quá lớn: chuyển hẳn sang streaming
-                }
-            }
-
-            if tx.send(Ok(frame)).is_err() {
-                return Ok(()); // chương trình đang thoát
-            }
-        }
-
-        match count {
-            0 => return Err(fail(&"không có frame nào")),
-            1 => return Ok(()), // ảnh tĩnh: kết thúc luồng, CPU = 0
-            _ => {}
-        }
-
-        if let Some(frames) = &cache {
-            loop {
-                for frame in frames {
-                    if tx.send(Ok(Arc::clone(frame))).is_err() {
-                        return Ok(());
-                    }
-                }
-            }
+impl Animation {
+    pub fn advance(&mut self, canvas: &mut Canvas) -> Result<Step, String> {
+        match &mut self.0 {
+            Kind::Gif(stream) => stream.advance(canvas),
+            Kind::Apng(stream) => stream.advance(canvas),
         }
     }
 }
 
-/// Mở file theo nội dung (magic bytes), không phụ thuộc phần mở rộng.
-fn open_frames(path: &Path) -> Result<Frames, String> {
-    let text = |e: &dyn std::fmt::Display| e.to_string();
+/// Nhận dạng theo nội dung file, không theo phần mở rộng.
+pub fn open(path: &Path, screen: (i32, i32), scale: ScaleMode) -> Result<Media, String> {
+    let mut magic = [0u8; 8];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .map_err(|e| format!("Không đọc được {}: {e}", path.display()))?;
 
-    let mut file = File::open(path).map_err(|e| text(&e))?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).map_err(|e| text(&e))?;
-    file.seek(SeekFrom::Start(0)).map_err(|e| text(&e))?;
-    let reader = BufReader::new(file);
-
-    match &magic {
-        b"GIF8" => {
-            let decoder = GifDecoder::new(reader).map_err(|e| text(&e))?;
-            Ok(Box::new(decoder.into_frames()))
-        }
-        b"\x89PNG" => {
-            let decoder = PngDecoder::new(reader).map_err(|e| text(&e))?;
-            if decoder.is_apng().map_err(|e| text(&e))? {
-                let apng = decoder.apng().map_err(|e| text(&e))?;
-                Ok(Box::new(apng.into_frames()))
-            } else {
-                let still = DynamicImage::from_decoder(decoder).map_err(|e| text(&e))?;
-                let frame = image::Frame::new(still.into_rgba8());
-                Ok(Box::new(std::iter::once(Ok(frame))))
-            }
-        }
-        _ => Err("chỉ hỗ trợ GIF, PNG và APNG".into()),
+    if magic.starts_with(b"GIF8") {
+        return open_gif(path);
     }
+    if magic.starts_with(b"\x89PNG") {
+        let reader = png_reader(path)?;
+        if reader
+            .info()
+            .animation_control
+            .as_ref()
+            .is_some_and(|a| a.num_frames > 1)
+        {
+            return open_apng(path);
+        }
+    }
+    open_still(path, screen, scale)
 }
 
-/// RGBA -> BGRA ngay trên bộ đệm sẵn có (không cấp phát thêm).
-fn convert(frame: image::Frame) -> Frame {
-    let (numer, denom) = frame.delay().numer_denom_ms();
-    let delay = frame_delay(numer, denom);
-
-    let buffer = frame.into_buffer();
-    let (width, height) = buffer.dimensions();
-    let mut bgra = buffer.into_raw();
-    for pixel in bgra.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
-
-    Frame {
-        width,
-        height,
-        bgra,
-        delay,
-    }
+fn text(error: impl std::fmt::Display) -> String {
+    format!("Lỗi giải mã ảnh: {error}")
 }
 
-fn frame_delay(numer: u32, denom: u32) -> Duration {
-    let mut micros = u64::from(numer) * 1000 / u64::from(denom.max(1));
+fn buffered(path: &Path) -> Result<BufReader<File>, String> {
+    File::open(path).map(BufReader::new).map_err(text)
+}
+
+fn new_canvas(width: usize, height: usize) -> Result<Canvas, String> {
+    if width == 0 || height == 0 || width.saturating_mul(height) > MAX_PIXELS {
+        return Err(format!("Kích thước ảnh không hỗ trợ: {width}x{height}"));
+    }
+    Ok(Canvas::new(width, height))
+}
+
+fn frame_delay(millis: u64) -> Duration {
     // Quy ước như trình duyệt: delay <= 10ms được hiểu là 100ms.
-    if micros <= 10_000 {
-        micros = 100_000;
+    Duration::from_millis(if millis <= 10 { 100 } else { millis })
+}
+
+// ---------------------------------------------------------------- GIF
+
+struct GifStream {
+    path: PathBuf,
+    reader: gif::Decoder<BufReader<File>>,
+    /// Chỉ số màu của frame kế tiếp. Dùng lại cho mọi frame.
+    indices: Vec<u8>,
+    disposer: Disposer,
+    frames: usize,
+}
+
+fn gif_reader(path: &Path) -> Result<gif::Decoder<BufReader<File>>, String> {
+    let mut options = gif::DecodeOptions::new();
+    options.set_color_output(gif::ColorOutput::Indexed);
+    options.read_info(buffered(path)?).map_err(text)
+}
+
+fn open_gif(path: &Path) -> Result<Media, String> {
+    let mut probe = gif_reader(path)?;
+    let animated = probe.next_frame_info().map_err(text)?.is_some()
+        && matches!(probe.next_frame_info(), Ok(Some(_)));
+    drop(probe);
+
+    let reader = gif_reader(path)?;
+    let mut canvas = new_canvas(usize::from(reader.width()), usize::from(reader.height()))?;
+    let mut stream = GifStream {
+        path: path.to_path_buf(),
+        reader,
+        indices: Vec::new(),
+        disposer: Disposer::default(),
+        frames: 0,
+    };
+    let animation = if animated {
+        Some(Animation(Kind::Gif(Box::new(stream))))
+    } else {
+        stream.next(&mut canvas)?.ok_or("File GIF không có frame")?;
+        None
+    };
+    Ok(Media { canvas, animation })
+}
+
+impl GifStream {
+    /// `Ok(None)` khi hết file.
+    fn next(&mut self, canvas: &mut Canvas) -> Result<Option<Step>, String> {
+        let (area, disposal, transparent, delay) = match self.reader.next_frame_info() {
+            Ok(Some(frame)) => (
+                Rect {
+                    x: usize::from(frame.left),
+                    y: usize::from(frame.top),
+                    w: usize::from(frame.width),
+                    h: usize::from(frame.height),
+                },
+                match frame.dispose {
+                    gif::DisposalMethod::Background => Disposal::Background,
+                    gif::DisposalMethod::Previous => Disposal::Previous,
+                    _ => Disposal::Keep,
+                },
+                frame.transparent,
+                frame.delay,
+            ),
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(text(error)),
+        };
+
+        self.indices.resize(self.reader.buffer_size(), 0);
+        self.reader
+            .read_into_buffer(&mut self.indices)
+            .map_err(text)?;
+        let palette = self.reader.palette().map_err(text)?;
+
+        let mut changed = self.disposer.begin_frame(canvas, area, disposal);
+        changed = changed.union(canvas.blend_indexed(area, &self.indices, palette, transparent));
+        self.frames += 1;
+        Ok(Some(Step {
+            changed,
+            delay: frame_delay(u64::from(delay) * 10),
+        }))
     }
-    Duration::from_micros(micros).max(MIN_FRAME_TIME)
+
+    fn advance(&mut self, canvas: &mut Canvas) -> Result<Step, String> {
+        let result = self.next(canvas);
+        if let Ok(Some(step)) = result {
+            return Ok(step);
+        }
+        // Hết file (hoặc file bị cắt cụt): quay lại đầu.
+        if self.frames == 0 {
+            return Err(result
+                .err()
+                .unwrap_or_else(|| "File GIF không có frame".into()));
+        }
+        self.reader = gif_reader(&self.path)?;
+        self.frames = 0;
+        self.disposer.reset();
+        let cleared = canvas.clear(canvas.full());
+        let mut step = self.next(canvas)?.ok_or("File GIF không có frame")?;
+        step.changed = step.changed.union(cleared);
+        Ok(step)
+    }
+}
+
+// ---------------------------------------------------------------- APNG
+
+struct ApngStream {
+    path: PathBuf,
+    reader: png::Reader<BufReader<File>>,
+    buffer: Vec<u8>,
+    disposer: Disposer,
+    total: u32,
+    done: u32,
+}
+
+fn png_reader(path: &Path) -> Result<png::Reader<BufReader<File>>, String> {
+    let mut decoder = png::Decoder::new(buffered(path)?);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    decoder.read_info().map_err(text)
+}
+
+/// Ảnh mặc định không thuộc chuỗi động (không có fcTL) thì bỏ qua.
+fn skip_default_image(
+    reader: &mut png::Reader<BufReader<File>>,
+    buffer: &mut [u8],
+) -> Result<(), String> {
+    if reader.info().frame_control.is_none() {
+        reader.next_frame(buffer).map_err(text)?;
+    }
+    Ok(())
+}
+
+fn open_apng(path: &Path) -> Result<Media, String> {
+    let mut reader = png_reader(path)?;
+    let (width, height) = (reader.info().width as usize, reader.info().height as usize);
+    let total = reader
+        .info()
+        .animation_control
+        .as_ref()
+        .map_or(0, |a| a.num_frames);
+    let canvas = new_canvas(width, height)?;
+    let size = reader.output_buffer_size().ok_or("Ảnh quá lớn")?;
+    let mut buffer = vec![0; size];
+    skip_default_image(&mut reader, &mut buffer)?;
+
+    let stream = ApngStream {
+        path: path.to_path_buf(),
+        reader,
+        buffer,
+        disposer: Disposer::default(),
+        total,
+        done: 0,
+    };
+    Ok(Media {
+        canvas,
+        animation: Some(Animation(Kind::Apng(Box::new(stream)))),
+    })
+}
+
+impl ApngStream {
+    fn advance(&mut self, canvas: &mut Canvas) -> Result<Step, String> {
+        let mut changed = Rect::default();
+        if self.done >= self.total {
+            self.reader = png_reader(&self.path)?;
+            skip_default_image(&mut self.reader, &mut self.buffer)?;
+            self.done = 0;
+            self.disposer.reset();
+            changed = canvas.clear(canvas.full());
+        }
+
+        let output = self.reader.next_frame(&mut self.buffer).map_err(text)?;
+        let channels = match output.color_type {
+            png::ColorType::Grayscale => 1,
+            png::ColorType::GrayscaleAlpha => 2,
+            png::ColorType::Rgb => 3,
+            png::ColorType::Rgba => 4,
+            png::ColorType::Indexed => return Err("APNG: bảng màu chưa được giải".into()),
+        };
+        let control = self
+            .reader
+            .info()
+            .frame_control
+            .as_ref()
+            .ok_or("APNG thiếu fcTL")?;
+        let area = Rect {
+            x: control.x_offset as usize,
+            y: control.y_offset as usize,
+            w: control.width as usize,
+            h: control.height as usize,
+        };
+        let disposal = match control.dispose_op {
+            png::DisposeOp::None => Disposal::Keep,
+            png::DisposeOp::Background => Disposal::Background,
+            png::DisposeOp::Previous => Disposal::Previous,
+        };
+        let over = matches!(control.blend_op, png::BlendOp::Over);
+        let denominator = if control.delay_den == 0 {
+            100
+        } else {
+            control.delay_den
+        };
+        let millis = u64::from(control.delay_num) * 1000 / u64::from(denominator);
+
+        changed = changed.union(self.disposer.begin_frame(canvas, area, disposal));
+        let drawn = canvas.blend_pixels(area, &self.buffer, output.line_size, channels, over);
+        self.done += 1;
+        Ok(Step {
+            changed: changed.union(drawn),
+            delay: frame_delay(millis),
+        })
+    }
+}
+
+// ---------------------------------------------------------------- Ảnh tĩnh
+
+/// Thu nhỏ/cắt về đúng cỡ cần hiển thị để không giữ ảnh khổng lồ trong RAM.
+fn open_still(path: &Path, screen: (i32, i32), scale: ScaleMode) -> Result<Media, String> {
+    let mut picture = image::ImageReader::open(path)
+        .map_err(text)?
+        .with_guessed_format()
+        .map_err(text)?
+        .decode()
+        .map_err(text)?;
+
+    let (iw, ih) = image::GenericImageView::dimensions(&picture);
+    let (sw, sh) = (screen.0.max(1) as u32, screen.1.max(1) as u32);
+    if scale == ScaleMode::Center {
+        if iw > sw || ih > sh {
+            let (w, h) = (iw.min(sw), ih.min(sh));
+            picture = picture.crop_imm((iw - w) / 2, (ih - h) / 2, w, h);
+        }
+    } else {
+        let target = placement(scale, screen, (iw as i32, ih as i32));
+        let (w, h) = (target.w.max(1) as u32, target.h.max(1) as u32);
+        if w < iw && h < ih {
+            picture = picture.thumbnail_exact(w, h);
+        }
+    }
+
+    let rgba = picture.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut canvas = new_canvas(width as usize, height as usize)?;
+    canvas.blend_pixels(canvas.full(), rgba.as_raw(), width as usize * 4, 4, true);
+    Ok(Media {
+        canvas,
+        animation: None,
+    })
 }

@@ -1,92 +1,92 @@
-# livewall: hình nền động cho Windows 10/11 (Rust + Win32 GDI)
+# livewall 0.2: hình nền động cho Windows 10/11 (Rust + Win32 GDI)
 
-> **Trạng thái kiểm tra:** mã này CHƯA được biên dịch với `windows-sys` / `image` thật và
-> CHƯA chạy trên Windows (môi trường viết mã là Linux, không có hai crate đó).
-> Đã làm: soát kiểu bằng crate giả lập theo chữ ký API, và chạy thử logic luồng giải mã.
-> Các con số RAM bên dưới là ước tính, chưa đo.
+> **Trạng thái kiểm tra:** mã CHƯA được biên dịch với `windows-sys` / `gif` / `png` / `image`
+> thật và CHƯA chạy trên Windows. Đã làm: test thật cho phần lõi (ghép frame, cấu hình,
+> nhịp phát, chính sách game mode) và soát kiểu toàn bộ bằng crate giả lập.
+> Số RAM bên dưới là ước tính, chưa đo.
 
 ## Build
 
-Cần Rust bản stable mới (`rustup update`), toolchain **MSVC** và Visual Studio Build Tools
-(mục "Desktop development with C++"). Toolchain GNU không nhúng được manifest.
-
-```powershell
-cargo build --release
-# Kết quả: target\release\livewall.exe
-```
-
-Muốn .exe chạy được trên máy không có VC++ Runtime (file to hơn một chút):
+**Trên máy Windows** (Rust stable mới, toolchain MSVC, Visual Studio Build Tools):
 
 ```powershell
 $env:RUSTFLAGS = "-C target-feature=+crt-static"
-cargo build --release
+cargo test
+cargo build --release      # target\release\livewall.exe
 ```
 
-## Dùng
+**Bằng GitHub Actions:** đẩy cả thư mục (gồm `.github/`) lên repo. Workflow `build` chạy trên
+`windows-latest`, file `.exe` nằm ở mục Artifacts của lần chạy.
 
-Chép `livewall.exe` vào thư mục cố định, ví dụ `C:\LiveWall\`.
+## Cách dùng
 
-```powershell
-.\livewall.exe                              # dùng wallpaper.gif cạnh file .exe
-.\livewall.exe "D:\Anh\mua.gif"             # chỉ định ảnh (GIF / APNG / PNG)
-.\livewall.exe --install                    # khởi động cùng Windows, ảnh wallpaper.gif
-.\livewall.exe --install "D:\Anh\mua.gif"   # khởi động cùng Windows, ảnh chỉ định
-.\livewall.exe --uninstall                  # gỡ khỏi khởi động
-```
+1. Nếu đang chạy bản cũ, thoát nó trước (Ctrl+Alt+Q).
+2. Chép `livewall.exe` vào thư mục **ghi được**, ví dụ `C:\LiveWall\` (không dùng Program Files).
+3. Mở `livewall.exe`: biểu tượng xuất hiện ở khay hệ thống và bảng điều khiển mở ra.
+4. Bấm **Chọn file hình nền**, chỉnh tùy chọn, rồi **Lưu & Áp dụng**.
 
-- Thoát: **Ctrl + Alt + Q**.
-- `--install` chỉ ghi Registry, không tự chạy app. Kết quả được báo bằng hộp thoại.
-- Đổi ảnh: thoát app, chạy lại với ảnh mới (và `--install` lại).
-- Di chuyển file .exe hoặc ảnh thì phải `--install` lại.
-- Nếu đã từng tắt app trong Task Manager > Startup apps, hãy bật lại ở đó.
+- Menu chuột phải ở khay: Mở bảng điều khiển, Tạm dừng/Tiếp tục, Khởi động cùng Windows, Thoát.
+- Nhấp đúp biểu tượng: mở bảng điều khiển. Phím tắt thoát: **Ctrl+Alt+Q**.
+- Cấu hình lưu ở `config.ini` cạnh file `.exe`.
+- Dòng lệnh: `--minimized`, `--settings`, `--install [ảnh]`, `--uninstall`, hoặc `livewall.exe anh.gif`.
+- **Nâng cấp từ bản 0.1 đã `--install`:** mở bảng điều khiển và bấm Lưu một lần để cập nhật
+  lệnh khởi động trong Registry.
+
+## Game mode
+
+| Lựa chọn | Hành vi |
+|---|---|
+| Mặc định | Cửa sổ toàn màn hình / borderless: dừng và giải phóng bộ đệm |
+| 5 FPS | Thêm: danh sách trống thì giảm khi đang dùng cửa sổ ứng dụng bất kỳ; có danh sách thì giảm khi game trong đó đang chạy |
+| Danh sách | Thêm: tiến trình trong danh sách đang chạy thì dừng, giữ lại một khung hình |
+
+- Khoá máy hoặc tắt màn hình: luôn dừng.
+- Danh sách quét mỗi 2 giây. `javaw.exe` khớp với **mọi** ứng dụng Java, không riêng Minecraft.
+- Windows không có cách chắc chắn để biết một cửa sổ thường có phải game hay không, nên chế độ
+  5 FPS dựa vào danh sách hoặc cửa sổ đang active.
+- Ở 5 FPS ảnh động chạy chậm lại (chủ ý, để giảm cả công giải mã).
+- Tiến trình chạy ở mức ưu tiên `BELOW_NORMAL`. Không dùng `IDLE` để menu khay vẫn phản hồi.
+
+## Tài nguyên
+
+- Luồng render ngủ trên event + timer; khi dừng hoặc ảnh tĩnh thì không thức dậy.
+  Luồng chính vẫn thức mỗi 0,5 giây để kiểm tra fullscreen.
+- Giới hạn FPS giữ đúng tốc độ gốc, chỉ bớt số lần vẽ. Chỉ vẽ lại vùng thay đổi.
+- Bộ đệm ảnh ước tính:
+
+| Loại | 1920x1080 | 1280x720 |
+|---|---|---|
+| GIF động | khoảng 10 MiB | khoảng 4,4 MiB |
+| APNG động | khoảng 16 MiB | khoảng 7 MiB |
+| Ảnh tĩnh | khoảng 8 MiB | khoảng 3,5 MiB |
+
+- Cửa sổ cài đặt chạy ở tiến trình riêng, đóng là trả lại toàn bộ RAM của giao diện.
+- Sau khi bị dừng vì fullscreen, ảnh động phát lại từ đầu.
+- Fullscreen trên **bất kỳ** màn hình nào cũng làm hình nền (ở màn hình chính) tạm dừng.
 
 ## Cấu trúc
 
 | File | Nội dung |
 |---|---|
-| `src/main.rs` | Tham số dòng lệnh, vòng lặp phát ảnh, auto-pause, thoát |
-| `src/win_desktop.rs` | Gắn vào desktop, vẽ GDI, hotkey, fullscreen, khôi phục hình nền |
-| `src/animator.rs` | Giải mã trên luồng nền, đổi sang BGRA, cache ảnh nhỏ |
+| `src/main.rs` | Tham số dòng lệnh |
+| `src/app.rs` | Tiến trình chính: trạng thái, khay, khoá máy, tắt màn hình |
+| `src/render.rs` | Luồng render, vẽ GDI |
+| `src/animator.rs` | Giải mã GIF / APNG / ảnh tĩnh |
+| `src/compose.rs` | Ghép frame trên canvas (có test) |
+| `src/logic.rs` | Chính sách, co giãn, nhịp FPS (có test) |
+| `src/config.rs` | `config.ini` (có test) |
+| `src/win_desktop.rs` | Gắn vào WorkerW / Progman |
+| `src/gamemode.rs` | Fullscreen, quét tiến trình, độ ưu tiên |
+| `src/tray.rs`, `src/ui.rs` | Khay hệ thống, bảng điều khiển |
 | `src/startup.rs` | Registry Run, single instance |
-| `build.rs`, `app.manifest` | Nhúng manifest (Windows 8+ và DPI) |
-
-## Khác với đề bài, và lý do
-
-1. **Windows 11 24H2 trở lên** không còn dùng được cách `SetParent` vào `WorkerW` như cũ.
-   App nhận biết qua cờ `WS_EX_NOREDIRECTIONBITMAP` của `Progman`, rồi gắn một cửa sổ
-   layered làm con của `Progman`, ngay dưới lớp icon. Windows cũ hơn vẫn đi đường `WorkerW`.
-2. **Thêm feature** `Win32_System_Threading` và `Win32_Security`: cần cho `CreateMutexW`.
-3. **Không giải mã sẵn mọi frame.** Một frame 1920x1080 BGRA là khoảng 7,9 MiB, 100 frame là
-   gần 800 MiB. App chỉ giải mã trước 1 frame; ảnh động có tổng dung lượng giải nén
-   không quá 12 MiB mới được cache.
-4. **Chờ desktop tối đa 15 giây** (thử lại mỗi 200 ms).
-
-## RAM, CPU, tốc độ khởi động
-
-Bộ đệm ảnh khi phát GIF dạng streaming (khoảng 3 frame, đỉnh ngắn khoảng 4), chưa tính
-phần nền của tiến trình:
-
-| Kích thước GIF | Bộ đệm ảnh (ước tính) |
-|---|---|
-| 1920x1080 | 24–32 MiB (dễ vượt mục tiêu 30 MB) |
-| 1280x720 | 11–14 MiB |
-| 960x540 | 6–8 MiB |
-
-- **Nên dùng GIF tối đa 1280x720**; app tự phóng lấp đầy màn hình (giữ tỉ lệ, cắt phần thừa).
-  APNG có thể tốn hơn GIF.
-- CPU gần 0 khi: ảnh tĩnh, hoặc đang có ứng dụng fullscreen. Khi đang phát ảnh động thì CPU
-  **không** bằng 0 (giải mã + co giãn GDI), tăng theo độ phân giải và FPS.
-- Mục tiêu khởi động dưới 50 ms chưa được đo. Ngoài ra Microsoft không đảm bảo thời điểm
-  chạy các mục trong khoá `Run`, Windows có thể trì hoãn vài giây sau khi đăng nhập.
-- Dung lượng .exe dưới 1 MB cũng cần kiểm tra sau khi build.
 
 ## Checklist thử trên máy thật
 
-1. `cargo run -- D:\Anh\mua.gif` (bản debug có console, in ra kiểu desktop phát hiện được).
-2. Hình nằm sau icon, icon vẫn bấm được.
-3. Mở video/game fullscreen: CPU của app về gần 0; thoát fullscreen thì phát tiếp.
-4. Restart `explorer.exe` trong Task Manager: hình tự gắn lại.
-5. Ctrl+Alt+Q: hình nền gốc hiện lại. **Nếu đang dùng Slideshow hoặc Spotlight**, hãy kiểm
-   tra thiết lập hình nền có bị đổi thành ảnh tĩnh không.
-6. `--install`, khởi động lại máy.
-7. Mở Task Manager > Details để đo RAM và CPU thực tế.
+1. Hình nằm sau icon; icon vẫn bấm được (thử cả Windows 11 24H2 trở lên nếu có).
+2. Đổi ảnh GIF, APNG, JPG và cả 4 kiểu co giãn.
+3. Mở video/game fullscreen, rồi Alt-Tab ra.
+4. Khoá máy (Win+L) rồi mở lại.
+5. Restart `explorer.exe`: hình và biểu tượng khay tự trở lại.
+6. Thoát: hình nền gốc hiện lại. Nếu dùng Slideshow/Spotlight, kiểm tra thiết lập có bị đổi không.
+7. Bật khởi động cùng Windows rồi khởi động lại máy.
+8. Đo RAM/CPU trong Task Manager > Details.
