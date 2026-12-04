@@ -1,0 +1,32 @@
+[package]
+name = "livewall"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",          # bắt buộc cho CreateMutexW / CreateWaitableTimerExW
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",  # CreateMutexW, waitable timer
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+image = { version = "0.25", default-features = false, features = ["gif", "png"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+
+# Tuỳ chọn: bỏ dấu # để giải mã nhanh hơn (đỡ tốn CPU), đổi lại file .exe to hơn một chút.
+# [profile.release.package.image]
+# opt-level = 3
+# [profile.release.package.gif]
+# opt-level = 3
+# [profile.release.package.weezl]
+# opt-level = 3
